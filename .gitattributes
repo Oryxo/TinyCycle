@@ -4,5 +4,3 @@
 *.yml text eol=lf
 *.json text eol=lf
 *.txt text eol=lf
-# Preserve the byte-identical historical reference and its published checksum.
-*.csv -text

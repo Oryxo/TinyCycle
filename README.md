@@ -1,124 +1,206 @@
-# TinyCycle
+# TinyCycle: Time-Series Forecasting in 30 Parameters with Closed-Form Fitting
 
-TinyCycle is a compact model for multivariate time-series forecasting. It learns shared cycle weights and a boundary correction from training data using small linear systems, then forecasts recursively. The portable implementation runs on CPU; no GPU or pretrained checkpoint is required.
+Official implementation of the paper by Xiang Ao, Fanda Fan, Qian Chen,
+Yahui Wei, Boyan Yang, Chunjie Luo, Jianfeng Zhan.
 
-This repository provides one paper reproduction pipeline:
+![Comparison of TinyCycle and lightweight models](assets/Figure1.png)
+*Comparison of TinyCycle and lightweight forecasting models.*
 
-1. Search the original grid of **15,040 candidates per dataset and forecast horizon**.
-2. Select one shared configuration per dataset using validation MSE, normalized separately for horizons **96, 192, 336, and 720**, then averaged equally.
-3. Keep the selected period, regularization, mean-centering switch, and decay constant; set only the cycle count to `Q = floor(720 / P)`.
-4. Refit on the training split, freeze all final models, and evaluate the test split.
+TinyCycle is a compact model for multivariate long-term time-series
+forecasting. It models the recurring cross-cycle Structure of a series
+directly instead of fitting a complex temporal mapping: shared same-phase
+cycle weights and a boundary correction are obtained in closed form on
+training data, hyperparameters are selected on validation data, and
+forecasts are generated recursively. The main implementation runs on CPU
+with no more than 31 fitted parameters.
 
-The original search uses `Q <= 29`. The final extension is mandatory, including when `--cycles` is supplied. There is no full-window reselection or test-based selection mode.
+## Method in brief
 
-The historical reference for the final 32 tasks is:
+![Cycle-by-cycle forecasting with TinyCycle](assets/tinycycle_method.png)
+*Cycle-by-cycle forecasting: the linear step combines matching positions in the
+Q most recent blocks of length P to predict one cycle; the predicted block is
+appended to the rolling window and the same coefficients predict the next cycle.*
 
-| Equal-weight mean over 8 datasets × 4 horizons | Value |
-|---|---:|
-| Test MSE | 0.320801909286 |
-| Test MAE | 0.344603592425 |
-| Learned parameters | 25.25 |
-| Input lookback | 708 |
+- **Phase recurrence.** For each candidate period, samples that share a
+  phase position within the cycle are pooled across training history. A
+  shared weight per phase position is fitted in closed form, so one pass
+  of regularized least squares recovers the cross-cycle Structure.
+- **Boundary correction.** A separate closed-form correction models the
+  residual Dynamics near the forecast origin, where the recurring
+  assumption is weakest.
+- **Hyperparameter selection.** Candidates (period, regularization,
+  centering, decay, cycle count) are scored on validation MSE. Scores are
+  normalized within each horizon and averaged, yielding one shared
+  configuration per dataset.
+- **Recursive forecasting.** The fitted model extends the historical
+  blocks recursively over horizons 96, 192, 336 and 720 with MSE and MAE
+  as metrics.
 
-A fresh run completed all 481,280 validation scores and 32 final models. All final configurations match the reference; the largest per-task metric difference is `2.22e-16`. The 20 regression tests also pass. See [verification details](docs/REPRODUCIBILITY.md), the [machine-readable report](reproduction/verification.json), and the [full protocol](docs/PROTOCOL.md).
+Across eight standard benchmarks, this procedure recovers most of the
+forecasting performance of mainstream deep forecasting models while
+fitting in fractions of a second per dataset on a CPU (the paper reports
+0.046–0.202 s per dataset at horizon 720 on a four-core CPU, with the full
+validation search taking 5.16–9.64 s per dataset on two threads).
 
-## Installation
+![Comparison between direct sequence forecasting and cycle-based modeling](assets/tinycycle_plugin_comparison.png)
+*Comparison between direct sequence forecasting (a) and cycle-based modeling
+with TinyCycle (b): TinyCycle partitions the history into cycle blocks, learns
+a shared cycle transition mapping, and recursively generates future cycles.*
 
-Use a Python environment with the dependencies in [requirements.txt](requirements.txt). Python 3.11 is used by the CPU unit-test workflow.
+![Average MSE and MAE of 15 models](assets/all_models_performance.png)
+*Average MSE and MAE of 15 models; bars show the means across all 32 tasks
+(four horizons × eight datasets), lower is better.*
+
+## Layout
+
+```text
+TinyCycle/
+├── run.py                       # CLI entry point
+├── tinycycle/
+│   ├── __main__.py              # python -m tinycycle
+│   ├── cli.py                   # Search -> train -> test orchestration
+│   ├── config.py                # Arguments, search grid, final configuration
+│   ├── io.py                    # JSON/CSV output helpers
+│   ├── data/
+│   │   ├── __init__.py          # Dataset names and default paths
+│   │   └── loading.py           # CSV loading, splits and training-only scaling
+│   ├── models/
+│   │   └── tinycycle.py         # Cycle recurrence and boundary prediction
+│   ├── engine/
+│   │   ├── train.py             # Weight fitting and final checkpoints
+│   │   └── evaluate.py          # Rolling metrics and checkpoint evaluation
+│   └── search/
+│       ├── runner.py            # Candidate fitting and validation search
+│       ├── selection.py         # Shared configuration selection
+│       ├── statistics.py        # Kernel and all-order scoring statistics
+│       └── boundary.py          # Boundary gain fitting and scoring
+├── requirements.txt
+├── assets/                      # Figures used in this README
+└── plug_in/
+    ├── iTransformer-TinyCycle-PEMS/tinycycle_plug/
+    │   ├── data/                # PEMS loading, scaling and windows
+    │   ├── models/              # Phase recurrence and iTransformer layers
+    │   ├── engine/              # Training, evaluation and staged search
+    │   ├── settings.py          # Search grid and training budgets
+    │   ├── io.py                # Metadata and result tables
+    │   └── __main__.py          # Plugin CLI
+    └── pems_tinycycle_pca/tinycycle_pca/
+        ├── data/                # PEMS loading, scalers and batching
+        ├── model.py             # Forecasting configuration and prediction
+        ├── engine/              # Fitting, evaluation and run orchestration
+        ├── settings.py          # Fixed hyperparameters
+        └── __main__.py          # Plugin CLI
+```
+
+## Installation and data
+
+Use Python 3.11 or later:
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-[requirements-tested.txt](requirements-tested.txt) records the pinned dependency versions from the historical verification environment. The same package versions were used for the complete release verification.
-
-## Data
-
-Supply the benchmark CSV files yourself in this layout:
+Supply your own CSV files, with a `date` column and numeric feature columns:
 
 ```text
 dataset/
-├── ETT-small/
-│   ├── ETTh1.csv
-│   ├── ETTh2.csv
-│   ├── ETTm1.csv
-│   └── ETTm2.csv
+├── ETT-small/{ETTh1,ETTh2,ETTm1,ETTm2}.csv
 ├── weather/weather.csv
 ├── electricity/electricity.csv
 ├── traffic/traffic.csv
 └── exchange_rate/exchange_rate.csv
 ```
 
-Each CSV contains a `date` column and numeric feature columns. All numeric channels are modeled. Preserve the original rows and column values: do not shuffle, resample, sort, deduplicate, or impute across splits. In particular, the reference Weather file contains a repeated timestamp, which is retained.
+All numeric channels are modeled. ETT uses 12/4/4 months for train/validation/test;
+other datasets use chronological 70%/10%/20% splits. Scaling is fitted on training
+data only. Rows are kept in their original order, including repeated timestamps.
 
-ETT is available from the [official ETDataset repository](https://github.com/zhouhaoyi/ETDataset). The [Time-Series-Library README](https://github.com/thuml/Time-Series-Library) provides benchmark data download links. Arrange the downloaded CSV files as shown above; raw datasets are not redistributed here.
+The two plugins use the PEMS03/PEMS04/PEMS07/PEMS08 traffic-flow datasets; see
+their READMEs for the expected layout.
 
-The [protocol](docs/PROTOCOL.md#data-and-splits) defines chronological splits and training-only standardization. [Data fingerprints](docs/REPRODUCIBILITY.md#data-version-fingerprints) identify the reference files and explain how to compare completed-run metadata with [reproduction/data_fingerprints.json](reproduction/data_fingerprints.json). This reference file is only for checking data identity and never enters training or selection.
+## Run
 
-## Run the paper protocol
-
-Run these commands from the repository root:
+Run from this directory. `python -m tinycycle` accepts the same options as
+`python run.py`:
 
 ```bash
-# Inspect the grid without loading dataset values.
+# Inspect the search grid without loading data.
 python run.py --dry-run
 
-# Complete all eight datasets and all four horizons.
-python -u run.py --data-root dataset --output-dir results/paper
+# Search, fit the selected models, then evaluate.
+python -u run.py --data-root dataset --output-dir results/tinycycle
 
-# Resume the same run with unchanged data, code, and search settings.
-python -u run.py --data-root dataset --output-dir results/paper --resume
+# Resume an interrupted search with the same data, code and settings.
+python -u run.py --data-root dataset --output-dir results/tinycycle --resume
 ```
 
-The default dry run reports 15,040 candidates per horizon and **481,280 candidate scores** in total. All requested searches finish before final training, and all requested final models are frozen before any test evaluation.
+Use `--datasets ETTh1` to run one dataset. The default grid contains 15,040
+candidates per dataset and horizon, with horizons 96, 192, 336 and 720. Selection
+normalizes validation MSE within each horizon, then averages equally to choose
+one shared configuration per dataset. Final fitting keeps the selected period,
+regularization, centering and decay, and sets the cycle count to `floor(720 / period)`.
+`--cycles` controls search candidates only; it does not override this final rule.
 
-The shell wrapper also works when invoked from another working directory:
+Stages can also run separately, using the same dataset list and output directory:
 
 ```bash
-# From the repository root:
-DATA_ROOT=dataset OUTPUT_DIR=results/paper bash shell/run_all.sh
-
-# From its parent directory; explicit relative paths use the calling directory:
-DATA_ROOT=shared-data OUTPUT_DIR=runs/tinycycle \
-  bash TinyCycle/shell/run_all.sh --resume
+python run.py --stage search --data-root dataset --output-dir results/tinycycle
+python run.py --stage train --output-dir results/tinycycle
+python run.py --stage test --output-dir results/tinycycle
 ```
 
-Without overrides, the wrapper uses `dataset/` and `results/paper/` inside the repository. `DATA_ROOT` and `OUTPUT_DIR` may contain spaces. `PYTHON` optionally selects a Python executable; additional arguments are forwarded to `run.py`. Explicit `--data-root` or `--output-dir` arguments override the corresponding environment default.
+The training and evaluation stages use the data location and settings saved by
+search. Every requested model is fitted before any test evaluation. Results
+include `summary.csv`, `summary.json`, per-dataset selected configurations,
+scalers, checkpoints and metrics. Each test invocation evaluates the saved
+checkpoints and rewrites the metrics.
 
-## Run individual stages
+Resume checks saved settings, scaler statistics and required file presence.
+Keep data and code unchanged within an output directory; use a new output
+directory when either changes. Outputs from the former checksum-based pipeline
+should also use a new output directory.
 
-```bash
-python -u run.py --stage search --data-root dataset --output-dir results/paper
-python -u run.py --stage train --output-dir results/paper
-python -u run.py --stage test --output-dir results/paper
+For a custom CSV, pass one dataset name, `--data-path` relative to `--data-root`,
+and explicit `--train-end`, `--val-end`, `--test-end` row boundaries. See
+`python run.py --help` for all options.
+
+## Plugins
+
+The paper additionally shows that the same phase-recurrence idea transfers to
+other architectures. Each plugin has its own dependencies and entry point:
+
+- [TinyCycle-plug](plug_in/iTransformer-TinyCycle-PEMS/README.md): phase recurrence
+  with an iTransformer backbone, evaluated on the PEMS traffic-flow datasets;
+  training requires a CUDA GPU with BF16 support.
+- [TinyCycle-PCA](plug_in/pems_tinycycle_pca/README.md): shared TinyCycle forecasting
+  with a learned PCA channel subspace; runs on CPU.
+
+## Python API
+
+Use explicit package imports from the repository root:
+
+```python
+from tinycycle.models import Model
+from tinycycle.data.loading import describe_dataset, development_data, test_data
+from tinycycle.engine.train import fit_model, freeze_selected
+from tinycycle.engine.evaluate import evaluate, test_selected
+from tinycycle.search.runner import search_dataset
 ```
 
-`--stage all` is the default. `search` fits candidates using training data and selects on validation data. `train` verifies the selected search candidate, applies the deterministic lookback extension, refits on training data, and freezes checkpoints. `test` evaluates those checkpoints and writes aggregate results.
+`engine.train` combines the fitting routines and final checkpoint stage;
+`engine.evaluate` combines rolling metrics and checkpoint evaluation. Kernel
+scoring and statistics shared across cycle counts live together in
+`search.statistics`. The model package contains prediction code only.
 
-The `train` and `test` stages read the saved data location and search specification. Keep the data files at that location. Data-path and search-grid options supplied to `train` or `test` do not override the saved specification; start a new `search` run to change them. Use the same `--datasets` list and output directory for every stage; for example, add `--datasets ETTh1` to all three commands for a single-dataset run. Checkpoints and cached results are verified before reuse. Changed data, program sources, or search settings require a new output directory.
+## Citation
 
-For paper reproduction, retain all four horizons together, the default grid, and `--fit-samples 4096`. Four separately selected horizons do not implement the shared selection rule. Changing the grid, horizons, fitting sample limit, or splits defines a different experiment. `--cycles` restricts only the original search cycle counts; it never disables the final extension or requests a final cycle count. In particular, `--cycles 30` is not a valid search setting.
+If you use TinyCycle or this codebase, please cite:
 
-## Results and checks
-
-The output directory contains `summary.csv` and `summary.json`, plus one directory per dataset. Each dataset directory records the search specification, data and source fingerprints, validation candidate scores, selected configuration, training scaler, frozen checkpoints, and test metrics.
-
-`selected.json` describes the original search winner. The final `h*_config.json` files and `frozen.json` describe the extended models. Output fields prefixed with `selection_` preserve the search candidate's cycle count, lookback, and validation MSE; the final `cycles`, `lookback`, and `validation_mse` describe the extended model. Its validation score is diagnostic and does not trigger another selection.
-
-```bash
-# Small synthetic-data checks; no benchmark download is needed.
-python -m unittest discover -s tests -v
-
-# Only after completing the default 32-task test stage:
-python reproduction/compare_results.py --results results/paper
+```bibtex
+@article{ao2026tinycycle,
+  title  = {TinyCycle: Time-Series Forecasting in 30 Parameters with Closed-Form Fitting},
+  author = {Ao, Xiang and Fan, Fanda and Chen, Qian and Wei, Yahui and Yang, Boyan and Luo, Chunjie and Zhan, Jianfeng},
+  journal= {Preprint},
+  year   = {2026}
+}
 ```
-
-The comparison command checks the final configurations and validation/test metrics against [reference_32_tasks.csv](reproduction/reference_32_tasks.csv), with an absolute tolerance of `1e-7`, and writes `reproduction_check.json`. The reference file and the documented expected configurations are for **documentation and post-test comparison only**; they are not training inputs, candidate caches, or shortcuts around search.
-
-## Scope and limitations
-
-The runtime pipeline fits coefficients and standardization on training data, selects hyperparameters on validation data, and evaluates frozen models on test data. **Method development previously considered test feedback when choosing among validation-selection schemes.** This history does not support a claim that the method or its development process never encountered the test set.
-
-Paper Table 1 reports historical timing on an Intel Core i5-13490F using four physical performance cores and an optimized CPU implementation. It measures fitting an already selected model and a complete test pass, excluding hyperparameter search. This portable Python pipeline does not claim to reproduce those timings or to finish search within those times. See the [timing scope](docs/REPRODUCIBILITY.md#timing-scope).

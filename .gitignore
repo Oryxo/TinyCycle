@@ -8,10 +8,13 @@ __pycache__/
 /build/
 /dist/
 
-# Local benchmark data and generated runs; keep reproduction/reference_32_tasks.csv
+# Local benchmark data and generated runs
 /dataset/
 /results/
 /outputs/
+**/runs/
+**/tinycycle_results/
+*.log
 
 # Local editor/OS state and environment secrets
 .DS_Store
